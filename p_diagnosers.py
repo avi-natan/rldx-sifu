@@ -932,6 +932,389 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN(
     return output
 
 
+# =====================================================================================
+# brute_even_mis : BRUTE_EVEN with Multiple-Importance-Sampling (balance-heuristic) RE-SCORING.
+# Sampling is byte-for-byte identical to BRUTE_EVEN (same rollouts, same seeds, same budget).
+# The ONLY change is the gap-probability estimator used for the final fault score:
+#   baseline : p_hat(f,r,g) = (hits_r + 0.5)/(n + 1)          -- each rate uses only its own samples
+#   MIS      : p_hat(f,r,g) = sum_i H_i c_r(K_i,N_i) / sum_j n_j c_{r_j}(K_i,N_i)
+#              pooling EVERY rate's recorded rollouts for the same (fault,gap), re-weighted to r.
+# Both rankings are produced from the identical recorded rollouts; MIS is the primary ranking
+# (-> real_fault_rank), the baseline ranking is stored for an in-run fairness cross-check.
+# =====================================================================================
+
+_NEG_INF = float("-inf")
+
+
+def _log_c_rate(rho, K, N):
+    """log of c_rho(K,N) = rho^N (1-rho)^(K-N), with the degenerate boundaries handled (0^0=1)."""
+    if rho <= 0.0:
+        return 0.0 if N == 0 else _NEG_INF          # c_0 = [N==0]
+    if rho >= 1.0:
+        return 0.0 if N == K else _NEG_INF          # c_1 = [N==K]
+    return N * math.log(rho) + (K - N) * math.log1p(-rho)
+
+
+def _logsumexp(vals):
+    m = max(vals)
+    if m == _NEG_INF:
+        return _NEG_INF
+    s = 0.0
+    for v in vals:
+        s += math.exp(v - m)
+    return m + math.log(s)
+
+
+def execute_one_trace_counted(starting_state,
+                              trace_length,
+                              fault_mode,
+                              fault_rate,
+                              domain_name,
+                              instance_seed,
+                              rng,
+                              simulator,
+                              model,
+                              debug_print):
+    """IDENTICAL rollout to execute_one_trace (same rng consumption, same trajectory), but also
+    returns K = number of executed steps (coins thrown) and N = number of coin-FIRES
+    (random_val < fault_rate), including fires that did not change the action. Counting consumes
+    no RNG, so the produced trajectory is bit-for-bit the same as execute_one_trace."""
+    initial_obs, _ = simulator.reset(seed=instance_seed)
+    simulator.set_state(starting_state)
+    done = False
+    trunc = False
+    exec_len = 1
+    obs = starting_state
+    K = 0
+    N = 0
+
+    while not done and not trunc and exec_len <= trace_length:
+        healthy_action, _ = model.predict(refiners[domain_name](obs),
+                                          deterministic=DETERMINISTIC)
+        healthy_action = int(healthy_action)
+
+        random_val = rng.random()
+        K += 1
+        if random_val < fault_rate:
+            N += 1
+            faulty_action = fault_mode(healthy_action)
+        else:
+            faulty_action = healthy_action
+
+        obs, reward, done, trunc, info = simulator.step(faulty_action)
+        exec_len += 1
+
+    return obs, K, N
+
+
+def simulate_m_traces_mc_recorded(starting_state, observed_next_state, trace_length,
+                                  fault_mode, fault_rate,
+                                  domain_name, instance_seed,
+                                  simulator, model, comparator, debug_print,
+                                  min_tries=100,
+                                  max_tries=2000,
+                                  batch_size=50,
+                                  epsilon=0.02):
+    """Recording twin of simulate_m_traces_adaptive_monte_carlo: SAME seeding / loop / stop logic,
+    so the rollouts match exactly, but it additionally records per-rollout (K, N, H) in `samples`.
+    H = 1 if the rollout reproduced the observed gap end-state, else 0."""
+    curr_num_of_tries = 0
+    num_of_hits = 0
+    margin = None
+    curr_sim_seed = instance_seed
+    samples = []
+
+    rng = random.Random()
+
+    while True:
+        for i in range(batch_size):
+            rng.seed(curr_sim_seed)
+            sim_next_state, K, N = execute_one_trace_counted(starting_state, trace_length,
+                                                             fault_mode, fault_rate,
+                                                             domain_name, curr_sim_seed, rng,
+                                                             simulator, model, debug_print)
+            H = 1 if comparator(sim_next_state, observed_next_state) else 0
+            num_of_hits += H
+            samples.append((K, N, H))
+            curr_sim_seed += MAX_STATES
+
+        curr_num_of_tries += batch_size
+        p_hat = num_of_hits / curr_num_of_tries
+
+        if curr_num_of_tries >= min_tries:
+            error = math.sqrt(p_hat * (1.0 - p_hat) / curr_num_of_tries)
+            margin = 1.96 * error
+            if margin < epsilon:
+                break
+
+        if curr_num_of_tries >= max_tries:
+            break
+
+    return {
+        "min_tries": min_tries,
+        "max_tries": max_tries,
+        "num_of_hits": num_of_hits,
+        "num_of_tries": curr_num_of_tries,
+        "p_hat": p_hat,
+        "margin": margin if curr_num_of_tries >= min_tries else None,
+        "stop_reason": "confidence" if curr_num_of_tries < max_tries else "max_tries",
+        "trace_length": trace_length,
+        "samples": samples,
+    }
+
+
+def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
+        debug_print,
+        render_mode,
+        instance_seed,
+        ml_model_name,
+        domain_name,
+        observations,
+        candidate_fault_modes,
+        fault_rate_candidates,
+        epsilon,
+        ):
+    """BRUTE_EVEN sampling (unchanged), MIS balance-heuristic re-scoring. See header block above.
+
+    Only env knob is the total budget B (MG_BRUTE_B), identical to BRUTE_EVEN. The MIS estimate
+    pools, per (fault, gap), the recorded (K,N,H) of ALL rates in fault_rate_candidates and
+    re-weights to each target rate in the SAME grid (no rate 0 added -> grid is {0.1..1.0}).
+    """
+    import os as _os
+    import json as _json
+    B = int(_os.environ["MG_BRUTE_B"])
+    _jeffreys = True
+    LOG_FLOOR = 1e-12                               # guards log() only; Jeffreys keeps values well above it
+
+    F = len(candidate_fault_modes)
+    R = len(fault_rate_candidates)
+    G = sum(1 for _i in range(1, len(observations)) if observations[_i] is not None)
+    num_estimates = F * R * G
+    n_per_estimate = max(1, round(B / num_estimates)) if num_estimates else 1
+    log_n = math.log(n_per_estimate)
+
+    diagnosis_seed = instance_seed + SIMULATION_OFFSET
+    policy = load_trained_model(domain_name, ml_model_name)
+    simulator = make_wrapped_env(domain_name, render_mode)
+    initial_obs, _ = simulator.reset(seed=instance_seed)
+    S_0 = initial_obs
+    assert comparators[domain_name](observations[0], S_0)
+    assert len(observations) <= MAX_STATES, (
+        f"trajectory length {len(observations)} exceeds MAX_STATES {MAX_STATES}; "
+        f"raise MAX_STATES in h_consts.")
+
+    diagnosis_time_sec_start = time.time()
+
+    # final per-gap scalar estimates: [i][rate][fault] -> p_hat  (raw samples discarded per gap)
+    baseline_phat = {}
+    mis_phat = {}
+    last_observed_index = 0
+    gap_times = []
+    num_gaps = 0
+    num_of_observed_states = 1
+    adaptive_stats = []
+    sims_per_gap = []
+    sims_per_pair = {}
+    ess_values = []                                 # ESS per (gap,fault,target-rate) MIS estimate
+    mis_raw_gt1 = 0                                 # #raw MIS estimates > 1.0 (reported, not clipped)
+    mis_raw_zero = 0                                # #raw MIS estimates == 0.0 (need the floor)
+    mis_estimate_count = 0
+
+    rates = list(fault_rate_candidates)
+
+    for i in range(1, len(observations)):
+        if observations[i] is None:
+            continue
+
+        baseline_phat[i] = {r: {} for r in rates}
+        mis_phat[i] = {r: {} for r in rates}
+        num_of_observed_states += 1
+        current_gap_length = i - last_observed_index
+
+        min_tries = n_per_estimate
+        max_tries = n_per_estimate
+        this_batch = n_per_estimate
+        this_epsilon = -1.0
+
+        current_gap_seed = diagnosis_seed + last_observed_index
+        top_seed_offset_during_iterations = (max_tries + 50) * MAX_STATES
+        assert current_gap_seed + top_seed_offset_during_iterations < instance_seed + SEED_BLOCK, (
+            f"MC seeds overflow this instance's block (B={B}, n={n_per_estimate}, "
+            f"MAX_STATES={MAX_STATES}). Increase SEED_BLOCK.")
+
+        gap_start_time = time.time()
+        gap_sims_total = 0
+
+        # per-gap raw samples, kept only for the duration of this gap: samples_if[fault][rate] = [(K,N,H)]
+        samples_if = {f: {} for f in candidate_fault_modes}
+
+        for curr_fault_rate in rates:
+            for curr_fault_key in candidate_fault_modes:
+                res = simulate_m_traces_mc_recorded(
+                    observations[last_observed_index],
+                    observations[i],
+                    current_gap_length,
+                    candidate_fault_modes[curr_fault_key],
+                    curr_fault_rate,
+                    domain_name,
+                    current_gap_seed,
+                    simulator,
+                    policy,
+                    comparators[domain_name],
+                    debug_print,
+                    min_tries=min_tries,
+                    max_tries=max_tries,
+                    batch_size=this_batch,
+                    epsilon=this_epsilon,
+                )
+                samples_if[curr_fault_key][curr_fault_rate] = res["samples"]
+                # ----- baseline (own-samples Jeffreys) : identical to BRUTE_EVEN -----
+                if _jeffreys:
+                    p_hat = (res["num_of_hits"] + 0.5) / (res["num_of_tries"] + 1)
+                else:
+                    p_hat = max(res["p_hat"], 1e-12)
+                baseline_phat[i][curr_fault_rate][curr_fault_key] = p_hat
+                adaptive_stats.append(res)
+                n_sims = res["num_of_tries"]
+                gap_sims_total += n_sims
+                pair_key = f"{curr_fault_key}|{curr_fault_rate}"
+                sims_per_pair[pair_key] = sims_per_pair.get(pair_key, 0) + n_sims
+
+        # ----- MIS re-scoring for this gap : pool all rates per fault, re-weight to each target -----
+        for f in candidate_fault_modes:
+            pooled = [knh for r in rates for knh in samples_if[f][r]]
+            # mixture log-denominator per pooled sample (independent of the target rate)
+            logden = []
+            for (K, N, _H) in pooled:
+                logden.append(_logsumexp([log_n + _log_c_rate(rj, K, N) for rj in rates]))
+            for r_t in rates:
+                num = 0.0
+                sw = 0.0
+                sw2 = 0.0
+                for (K, N, H), ld in zip(pooled, logden):
+                    if ld == _NEG_INF:
+                        continue
+                    w = math.exp(_log_c_rate(r_t, K, N) - ld)
+                    sw += w
+                    sw2 += w * w
+                    if H:
+                        num += w
+                mis_phat[i][r_t][f] = num
+                mis_estimate_count += 1
+                if num > 1.0:
+                    mis_raw_gt1 += 1
+                if num == 0.0:
+                    mis_raw_zero += 1
+                if sw2 > 0.0:
+                    ess_values.append((sw * sw) / sw2)
+
+        del samples_if
+        gap_end_time = time.time()
+        gap_times.append(gap_end_time - gap_start_time)
+        sims_per_gap.append(gap_sims_total)
+        num_gaps += 1
+        last_observed_index = i
+
+    def _score_and_rank(phat_table, jeffreys_point):
+        # jeffreys_point=False : values are ALREADY Jeffreys (baseline) -> log directly.
+        # jeffreys_point=True  : values are raw MIS point estimates -> apply the SAME Jeffreys
+        #   smoothing as the baseline, with the SAME per-estimate n, so zero/one boundaries and the
+        #   score range [0.5/(n+1), (n+0.5)/(n+1)] match baseline exactly. Only the estimator differs.
+        logL = {}
+        for f in candidate_fault_modes:
+            logL[f] = {}
+            for r in rates:
+                s = 0.0
+                for i in range(1, len(observations)):
+                    if observations[i] is None:
+                        continue
+                    p = phat_table[i][r][f]
+                    if jeffreys_point:
+                        p_clip = min(max(p, 0.0), 1.0)
+                        p = (p_clip * n_per_estimate + 0.5) / (n_per_estimate + 1)
+                    p = min(max(p, LOG_FLOOR), 1.0)
+                    s += math.log(p)
+                logL[f][r] = s
+        best_rate = {}
+        best_logL = {}
+        for f in candidate_fault_modes:
+            br = max(rates, key=lambda r: logL[f][r])
+            best_rate[f] = br
+            best_logL[f] = logL[f][br]
+        ranked = sorted(best_logL.items(), key=lambda x: x[1], reverse=True)
+        return ranked, best_rate, best_logL, logL
+
+    mis_sorted, mis_best_rate, mis_best_logL, mis_logL = _score_and_rank(mis_phat, jeffreys_point=True)
+    base_sorted, base_best_rate, base_best_logL, _base_logL = _score_and_rank(baseline_phat, jeffreys_point=False)
+
+    # primary ranking = MIS
+    sorted_faults = mis_sorted
+    best_rate_per_fault = mis_best_rate
+    T = num_of_observed_states - 1
+    sorted_faults_geo = [(fault, math.exp(logL / T)) for fault, logL in sorted_faults]
+
+    extra_output = ""
+    for fault, logL in sorted_faults:
+        rate = best_rate_per_fault[fault]
+        extra_output += (f"Fault: {fault}, logL: {logL:.6f}, Best Estimated Rate: {rate}\n")
+
+    diagnosis_time_sec = time.time() - diagnosis_time_sec_start
+    avg_gap_time = sum(gap_times) / len(gap_times) if gap_times else 0.0
+
+    output = {}
+    output["diagnosis_time_sec"] = diagnosis_time_sec
+    output["diagnosis_time_ms"] = diagnosis_time_sec * 1000
+    output["avg_gap_time"] = avg_gap_time
+    output["num_gaps"] = num_gaps
+    output["sorted_faults"] = sorted_faults                 # MIS (primary -> real_fault_rank)
+    output["sorted_faults_with_exp_val"] = sorted_faults_geo
+    output["best_rate_per_fault"] = best_rate_per_fault
+    output["log_prob_total_per_fault_and_rate"] = mis_logL
+    output["fault_rate_candidates"] = fault_rate_candidates
+    output["observations"] = observations
+    output["observations_len"] = len(observations)
+    output["extra_output"] = extra_output
+
+    # ----- baseline ranking from the SAME rollouts (in-run fairness cross-check) -----
+    output["baseline_sorted_faults"] = base_sorted
+    output["baseline_best_rate_per_fault"] = base_best_rate
+
+    total_calls = len(adaptive_stats)
+    avg_tries = sum(s["num_of_tries"] for s in adaptive_stats) / total_calls if total_calls else 0
+    output["adaptive_total_calls"] = total_calls
+    output["adaptive_avg_real_tries"] = avg_tries
+
+    all_tries = [s["num_of_tries"] for s in adaptive_stats]
+    output["jeffreys_floor"] = _jeffreys
+    output["total_simulations"] = sum(all_tries)
+    output["sims_count"] = len(all_tries)
+    output["sims_avg"] = (sum(all_tries) / len(all_tries)) if all_tries else 0
+    output["sims_min"] = min(all_tries) if all_tries else 0
+    output["sims_max"] = max(all_tries) if all_tries else 0
+    output["sims_per_gap"] = _json.dumps(sims_per_gap)
+    output["sims_per_pair"] = _json.dumps(sims_per_pair)
+
+    # ----- total-budget fields -----
+    output["budget_total_requested"] = B
+    output["budget_split"] = "even_mis"
+    output["budget_per_estimate_n"] = n_per_estimate
+    output["budget_num_estimates"] = num_estimates
+
+    # ----- MIS diagnostics -----
+    output["mis_estimator"] = "balance_heuristic"
+    output["mis_num_references"] = R
+    output["mis_mean_ess"] = (sum(ess_values) / len(ess_values)) if ess_values else 0.0
+    output["mis_min_ess"] = min(ess_values) if ess_values else 0.0
+    output["mis_estimate_count"] = mis_estimate_count
+    output["mis_raw_gt1_count"] = mis_raw_gt1           # raw estimate > 1.0 (reported, not silenced)
+    output["mis_raw_zero_count"] = mis_raw_zero         # raw estimate == 0.0 (handled by matched Jeffreys)
+    output["mis_score_transform"] = "jeffreys_point_n"  # (clip01*n+0.5)/(n+1), same n & range as baseline
+    output["mis_log_floor"] = LOG_FLOOR
+    output["mis_pooled_per_estimate"] = R * n_per_estimate
+
+    return output
+
+
 def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_LENGTH(
         debug_print,
         render_mode,
