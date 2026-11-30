@@ -1419,10 +1419,13 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_
     LOG_FLOOR = 1e-12
 
     target_rates = list(fault_rate_candidates)                      # the 10-rate diagnosis grid
-    # sampling references: parse env subset; default = every target rate (plain brute_even_mis)
+    # sampling references: parse env subset; default = every target rate (plain brute_even_mis).
+    # Accept comma / underscore / semicolon / space as separators -- sbatch --export splits VALUES on
+    # commas, so the cluster passes an underscore-delimited list (e.g. "0.1_0.5_0.9") to stay intact.
+    import re as _re
     _raw = _os.environ.get("MG_MIS_SAMPLE_RATES", "").strip()
     if _raw:
-        sample_rates = [float(x) for x in _raw.replace(" ", "").split(",") if x != ""]
+        sample_rates = [float(x) for x in _re.split(r"[,_;\s]+", _raw) if x != ""]
     else:
         sample_rates = list(target_rates)
     S = len(sample_rates)
