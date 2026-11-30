@@ -1385,6 +1385,330 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
     return output
 
 
+# =====================================================================================
+# brute_even_mis_sub : like BRUTE_EVEN_MIS, but the sampling budget is spent ONLY on a
+# SUBSET of reference rates (env MG_MIS_SAMPLE_RATES, e.g. "0.1,0.5,0.9"). The FULL budget B
+# is split across just those references (each gets ~3.3x more sims than the 10-rate brute),
+# then balance-heuristic MIS re-weights the pooled subset to score ALL target rates
+# (fault_rate_candidates, the full {0.1..1.0} grid), max-over-rate. So: sample 3 rates fully,
+# diagnose over 10. Distinct from the offline 3-ref re-score (which sampled all 10 at B/10 and
+# only pooled 3): here the 3 references actually RECEIVE the whole budget.
+# Compare against the standalone brute_even (all-10 sampling) run, paired by instance.
+# =====================================================================================
+
+def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_SUB(
+        debug_print,
+        render_mode,
+        instance_seed,
+        ml_model_name,
+        domain_name,
+        observations,
+        candidate_fault_modes,
+        fault_rate_candidates,
+        epsilon,
+        ):
+    """BRUTE_EVEN sampling restricted to the SUBSET of reference rates in MG_MIS_SAMPLE_RATES
+    (full budget B split across just those), MIS-reweighted to ALL target rates
+    (fault_rate_candidates), max-over-rate scoring. If MG_MIS_SAMPLE_RATES is unset it falls back
+    to sampling every target rate (== plain brute_even_mis). Budget knob: MG_BRUTE_B.
+    """
+    import os as _os
+    import json as _json
+    B = int(_os.environ["MG_BRUTE_B"])
+    _jeffreys = True
+    LOG_FLOOR = 1e-12
+
+    target_rates = list(fault_rate_candidates)                      # the 10-rate diagnosis grid
+    # sampling references: parse env subset; default = every target rate (plain brute_even_mis)
+    _raw = _os.environ.get("MG_MIS_SAMPLE_RATES", "").strip()
+    if _raw:
+        sample_rates = [float(x) for x in _raw.replace(" ", "").split(",") if x != ""]
+    else:
+        sample_rates = list(target_rates)
+    S = len(sample_rates)
+
+    F = len(candidate_fault_modes)
+    G = sum(1 for _i in range(1, len(observations)) if observations[_i] is not None)
+    num_estimates = F * S * G                                       # SAMPLING cost uses S references
+    n_per_estimate = max(1, round(B / num_estimates)) if num_estimates else 1
+    log_n = math.log(n_per_estimate)
+
+    diagnosis_seed = instance_seed + SIMULATION_OFFSET
+    policy = load_trained_model(domain_name, ml_model_name)
+    simulator = make_wrapped_env(domain_name, render_mode)
+    initial_obs, _ = simulator.reset(seed=instance_seed)
+    S_0 = initial_obs
+    assert comparators[domain_name](observations[0], S_0)
+    assert len(observations) <= MAX_STATES, (
+        f"trajectory length {len(observations)} exceeds MAX_STATES {MAX_STATES}; "
+        f"raise MAX_STATES in h_consts.")
+
+    diagnosis_time_sec_start = time.time()
+
+    baseline_phat = {}                                             # over SAMPLED rates (restricted brute)
+    mis_phat = {}                                                  # over ALL target rates
+    last_observed_index = 0
+    gap_times = []
+    num_gaps = 0
+    num_of_observed_states = 1
+    adaptive_stats = []
+    sims_per_gap = []
+    sims_per_pair = {}
+    ess_values = []
+    mis_raw_gt1 = 0
+    mis_raw_zero = 0
+    mis_estimate_count = 0
+
+    _is_data_dir = _os.environ.get("MG_IS_DATA_DIR")
+    is_store = {} if _is_data_dir else None
+    gaps_meta = []
+
+    for i in range(1, len(observations)):
+        if observations[i] is None:
+            continue
+
+        baseline_phat[i] = {r: {} for r in sample_rates}
+        mis_phat[i] = {r: {} for r in target_rates}
+        num_of_observed_states += 1
+        current_gap_length = i - last_observed_index
+
+        min_tries = n_per_estimate
+        max_tries = n_per_estimate
+        this_batch = n_per_estimate
+        this_epsilon = -1.0
+
+        current_gap_seed = diagnosis_seed + last_observed_index
+        top_seed_offset_during_iterations = (max_tries + 50) * MAX_STATES
+        assert current_gap_seed + top_seed_offset_during_iterations < instance_seed + SEED_BLOCK, (
+            f"MC seeds overflow this instance's block (B={B}, n={n_per_estimate}, "
+            f"MAX_STATES={MAX_STATES}). Increase SEED_BLOCK.")
+
+        gap_start_time = time.time()
+        gap_sims_total = 0
+        gidx = num_gaps
+        hist_fr = {f: {} for f in candidate_fault_modes}
+
+        for curr_fault_rate in sample_rates:                       # SAMPLE only the subset
+            for curr_fault_key in candidate_fault_modes:
+                res = simulate_m_traces_mc_recorded(
+                    observations[last_observed_index],
+                    observations[i],
+                    current_gap_length,
+                    candidate_fault_modes[curr_fault_key],
+                    curr_fault_rate,
+                    domain_name,
+                    current_gap_seed,
+                    simulator,
+                    policy,
+                    comparators[domain_name],
+                    debug_print,
+                    min_tries=min_tries,
+                    max_tries=max_tries,
+                    batch_size=this_batch,
+                    epsilon=this_epsilon,
+                )
+                h = {}
+                for (K, N, H) in res["samples"]:
+                    cell = h.get((K, N))
+                    if cell is None:
+                        cell = [0, 0]
+                        h[(K, N)] = cell
+                    cell[0] += 1
+                    cell[1] += H
+                hist_fr[curr_fault_key][curr_fault_rate] = h
+                if _jeffreys:
+                    p_hat = (res["num_of_hits"] + 0.5) / (res["num_of_tries"] + 1)
+                else:
+                    p_hat = max(res["p_hat"], 1e-12)
+                baseline_phat[i][curr_fault_rate][curr_fault_key] = p_hat
+                adaptive_stats.append(res)
+                n_sims = res["num_of_tries"]
+                gap_sims_total += n_sims
+                pair_key = f"{curr_fault_key}|{curr_fault_rate}"
+                sims_per_pair[pair_key] = sims_per_pair.get(pair_key, 0) + n_sims
+
+        # ----- MIS: pool the SAMPLED references, re-weight to ALL target rates -----
+        for f in candidate_fault_modes:
+            cells = {}
+            for r in sample_rates:
+                for kn, c in hist_fr[f][r].items():
+                    cc = cells.get(kn)
+                    if cc is None:
+                        cc = [0, 0]
+                        cells[kn] = cc
+                    cc[0] += c[0]
+                    cc[1] += c[1]
+            # mixture log-denominator over the SAMPLED references (n_j = n_per_estimate each)
+            logden = {kn: _logsumexp([log_n + _log_c_rate(rj, kn[0], kn[1]) for rj in sample_rates])
+                      for kn in cells}
+            for r_t in target_rates:
+                num = 0.0
+                sw = 0.0
+                sw2 = 0.0
+                for kn, (tot, hit) in cells.items():
+                    ld = logden[kn]
+                    if ld == _NEG_INF:
+                        continue
+                    w = math.exp(_log_c_rate(r_t, kn[0], kn[1]) - ld)
+                    sw += tot * w
+                    sw2 += tot * w * w
+                    num += hit * w
+                mis_phat[i][r_t][f] = num
+                mis_estimate_count += 1
+                if num > 1.0:
+                    mis_raw_gt1 += 1
+                if num == 0.0:
+                    mis_raw_zero += 1
+                if sw2 > 0.0:
+                    ess_values.append((sw * sw) / sw2)
+            if is_store is not None:
+                is_store.setdefault(f, {})[gidx] = {
+                    r: [[kn[0], kn[1], c[0], c[1]] for kn, c in hist_fr[f][r].items()]
+                    for r in sample_rates
+                }
+
+        if is_store is not None:
+            gaps_meta.append({"gap_index": gidx, "start": last_observed_index,
+                              "end": i, "length": current_gap_length})
+        del hist_fr
+        gap_end_time = time.time()
+        gap_times.append(gap_end_time - gap_start_time)
+        sims_per_gap.append(gap_sims_total)
+        num_gaps += 1
+        last_observed_index = i
+
+    def _score_and_rank(phat_table, rate_list, jeffreys_point):
+        logL = {}
+        for f in candidate_fault_modes:
+            logL[f] = {}
+            for r in rate_list:
+                s = 0.0
+                for i in range(1, len(observations)):
+                    if observations[i] is None:
+                        continue
+                    p = phat_table[i][r][f]
+                    if jeffreys_point:
+                        p_clip = min(max(p, 0.0), 1.0)
+                        p = (p_clip * n_per_estimate + 0.5) / (n_per_estimate + 1)
+                    p = min(max(p, LOG_FLOOR), 1.0)
+                    s += math.log(p)
+                logL[f][r] = s
+        best_rate = {}
+        best_logL = {}
+        for f in candidate_fault_modes:
+            br = max(rate_list, key=lambda r: logL[f][r])
+            best_rate[f] = br
+            best_logL[f] = logL[f][br]
+        ranked = sorted(best_logL.items(), key=lambda x: x[1], reverse=True)
+        return ranked, best_rate, best_logL, logL
+
+    mis_sorted, mis_best_rate, mis_best_logL, mis_logL = _score_and_rank(
+        mis_phat, target_rates, jeffreys_point=True)
+    base_sorted, base_best_rate, base_best_logL, _base_logL = _score_and_rank(
+        baseline_phat, sample_rates, jeffreys_point=False)
+
+    sorted_faults = mis_sorted
+    best_rate_per_fault = mis_best_rate
+    T = num_of_observed_states - 1
+    sorted_faults_geo = [(fault, math.exp(logL / T)) for fault, logL in sorted_faults]
+
+    extra_output = ""
+    for fault, logL in sorted_faults:
+        rate = best_rate_per_fault[fault]
+        extra_output += (f"Fault: {fault}, logL: {logL:.6f}, Best Estimated Rate: {rate}\n")
+
+    diagnosis_time_sec = time.time() - diagnosis_time_sec_start
+    avg_gap_time = sum(gap_times) / len(gap_times) if gap_times else 0.0
+
+    output = {}
+    output["diagnosis_time_sec"] = diagnosis_time_sec
+    output["diagnosis_time_ms"] = diagnosis_time_sec * 1000
+    output["avg_gap_time"] = avg_gap_time
+    output["num_gaps"] = num_gaps
+    output["sorted_faults"] = sorted_faults
+    output["sorted_faults_with_exp_val"] = sorted_faults_geo
+    output["best_rate_per_fault"] = best_rate_per_fault
+    output["log_prob_total_per_fault_and_rate"] = mis_logL
+    output["fault_rate_candidates"] = fault_rate_candidates
+    output["observations"] = observations
+    output["observations_len"] = len(observations)
+    output["extra_output"] = extra_output
+
+    output["baseline_sorted_faults"] = base_sorted                 # restricted brute (subset-sampled)
+    output["baseline_best_rate_per_fault"] = base_best_rate
+
+    total_calls = len(adaptive_stats)
+    avg_tries = sum(s["num_of_tries"] for s in adaptive_stats) / total_calls if total_calls else 0
+    output["adaptive_total_calls"] = total_calls
+    output["adaptive_avg_real_tries"] = avg_tries
+
+    all_tries = [s["num_of_tries"] for s in adaptive_stats]
+    output["jeffreys_floor"] = _jeffreys
+    output["total_simulations"] = sum(all_tries)
+    output["sims_count"] = len(all_tries)
+    output["sims_avg"] = (sum(all_tries) / len(all_tries)) if all_tries else 0
+    output["sims_min"] = min(all_tries) if all_tries else 0
+    output["sims_max"] = max(all_tries) if all_tries else 0
+    output["sims_per_gap"] = _json.dumps(sims_per_gap)
+    output["sims_per_pair"] = _json.dumps(sims_per_pair)
+
+    output["budget_total_requested"] = B
+    output["budget_split"] = "even_mis_sub"
+    output["budget_per_estimate_n"] = n_per_estimate
+    output["budget_num_estimates"] = num_estimates
+
+    output["mis_estimator"] = "balance_heuristic"
+    output["mis_sample_rates"] = _json.dumps(sample_rates)          # the SAMPLED references
+    output["mis_target_rates"] = _json.dumps(target_rates)          # the scored targets (all 10)
+    output["mis_num_references"] = S
+    output["mis_num_targets"] = len(target_rates)
+    output["mis_mean_ess"] = (sum(ess_values) / len(ess_values)) if ess_values else 0.0
+    output["mis_min_ess"] = min(ess_values) if ess_values else 0.0
+    output["mis_estimate_count"] = mis_estimate_count
+    output["mis_raw_gt1_count"] = mis_raw_gt1
+    output["mis_raw_zero_count"] = mis_raw_zero
+    output["mis_score_transform"] = "jeffreys_point_n"
+    output["mis_log_floor"] = LOG_FLOOR
+    output["mis_pooled_per_estimate"] = S * n_per_estimate
+
+    if is_store is not None:
+        import gzip as _gzip
+        import hashlib as _hashlib
+        _os.makedirs(_is_data_dir, exist_ok=True)
+        obs_sig = _hashlib.sha1(repr(observations).encode()).hexdigest()[:10]
+        fname = (f"is_seed{instance_seed}_obs{len(observations)}_"
+                 f"vis{num_of_observed_states}_B{B}_{obs_sig}.json.gz")
+        fpath = _os.path.join(_is_data_dir, fname)
+        payload = {
+            "schema": "is_sufficient_stats_v1",
+            "note": "data[fault][gap][origin_rate] = list of [K, N, total_sims, hits]; "
+                    "origin rates here are the SAMPLED subset (MG_MIS_SAMPLE_RATES).",
+            "instance_seed": instance_seed,
+            "budget_B": B,
+            "n_per_estimate": n_per_estimate,
+            "num_estimates": num_estimates,
+            "rates": sample_rates,
+            "target_rates": target_rates,
+            "obs_len": len(observations),
+            "num_observed_states": num_of_observed_states,
+            "obs_sig": obs_sig,
+            "gaps": gaps_meta,
+            "faults": list(candidate_fault_modes.keys()),
+            "data": {
+                str(f): {str(g): {str(r): cells for r, cells in per_r.items()}
+                         for g, per_r in per_g.items()}
+                for f, per_g in is_store.items()
+            },
+        }
+        with _gzip.open(fpath, "wt", encoding="utf-8") as _fh:
+            _json.dump(payload, _fh)
+        output["is_data_file"] = fpath
+        output["is_data_cells"] = sum(len(cells) for per_g in is_store.values()
+                                      for per_r in per_g.values() for cells in per_r.values())
+
+    return output
+
+
 def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_LENGTH(
         debug_print,
         render_mode,
