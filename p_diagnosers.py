@@ -1122,6 +1122,14 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
 
     rates = list(fault_rate_candidates)
 
+    # ----- opt-in persistence of the (K,N)->(total,hits) sufficient statistics (MG_IS_DATA_DIR) -----
+    # These stats are everything any rate-reweighting estimator needs (plain MC, origin-specific IS,
+    # balance-heuristic MIS), so future estimators can be tested WITHOUT re-running simulations.
+    # Bounded by gap geometry, not by budget. Unset env -> nothing written.
+    _is_data_dir = _os.environ.get("MG_IS_DATA_DIR")
+    is_store = {} if _is_data_dir else None          # is_store[fault][gap_idx][r_origin] = {(K,N):[tot,hits]}
+    gaps_meta = []
+
     for i in range(1, len(observations)):
         if observations[i] is None:
             continue
@@ -1145,8 +1153,9 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
         gap_start_time = time.time()
         gap_sims_total = 0
 
-        # per-gap raw samples, kept only for the duration of this gap: samples_if[fault][rate] = [(K,N,H)]
-        samples_if = {f: {} for f in candidate_fault_modes}
+        # per-gap (K,N)->[total,hits] histograms per (fault, rate); raw sample lists freed immediately.
+        gidx = num_gaps
+        hist_fr = {f: {} for f in candidate_fault_modes}
 
         for curr_fault_rate in rates:
             for curr_fault_key in candidate_fault_modes:
@@ -1167,7 +1176,17 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
                     batch_size=this_batch,
                     epsilon=this_epsilon,
                 )
-                samples_if[curr_fault_key][curr_fault_rate] = res["samples"]
+                # collapse the per-rollout (K,N,H) to a (K,N)->[total,hits] histogram (sufficient
+                # statistic for every rate-reweighting estimator); the full sample list is dropped.
+                h = {}
+                for (K, N, H) in res["samples"]:
+                    cell = h.get((K, N))
+                    if cell is None:
+                        cell = [0, 0]
+                        h[(K, N)] = cell
+                    cell[0] += 1
+                    cell[1] += H
+                hist_fr[curr_fault_key][curr_fault_rate] = h
                 # ----- baseline (own-samples Jeffreys) : identical to BRUTE_EVEN -----
                 if _jeffreys:
                     p_hat = (res["num_of_hits"] + 0.5) / (res["num_of_tries"] + 1)
@@ -1180,25 +1199,32 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
                 pair_key = f"{curr_fault_key}|{curr_fault_rate}"
                 sims_per_pair[pair_key] = sims_per_pair.get(pair_key, 0) + n_sims
 
-        # ----- MIS re-scoring for this gap : pool all rates per fault, re-weight to each target -----
+        # ----- MIS re-scoring from the (K,N) histograms (grouping is EXACT: weight constant per cell) -----
         for f in candidate_fault_modes:
-            pooled = [knh for r in rates for knh in samples_if[f][r]]
-            # mixture log-denominator per pooled sample (independent of the target rate)
-            logden = []
-            for (K, N, _H) in pooled:
-                logden.append(_logsumexp([log_n + _log_c_rate(rj, K, N) for rj in rates]))
+            # union of cells across origin rates, with per-cell summed (total, hits)
+            cells = {}
+            for r in rates:
+                for kn, c in hist_fr[f][r].items():
+                    cc = cells.get(kn)
+                    if cc is None:
+                        cc = [0, 0]
+                        cells[kn] = cc
+                    cc[0] += c[0]
+                    cc[1] += c[1]
+            # mixture log-denominator per cell: log( sum_j n_j c_{r_j}(K,N) ), n_j = n_per_estimate all j
+            logden = {kn: _logsumexp([log_n + _log_c_rate(rj, kn[0], kn[1]) for rj in rates]) for kn in cells}
             for r_t in rates:
                 num = 0.0
                 sw = 0.0
                 sw2 = 0.0
-                for (K, N, H), ld in zip(pooled, logden):
+                for kn, (tot, hit) in cells.items():
+                    ld = logden[kn]
                     if ld == _NEG_INF:
                         continue
-                    w = math.exp(_log_c_rate(r_t, K, N) - ld)
-                    sw += w
-                    sw2 += w * w
-                    if H:
-                        num += w
+                    w = math.exp(_log_c_rate(r_t, kn[0], kn[1]) - ld)
+                    sw += tot * w
+                    sw2 += tot * w * w
+                    num += hit * w
                 mis_phat[i][r_t][f] = num
                 mis_estimate_count += 1
                 if num > 1.0:
@@ -1207,8 +1233,15 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
                     mis_raw_zero += 1
                 if sw2 > 0.0:
                     ess_values.append((sw * sw) / sw2)
+            if is_store is not None:
+                is_store.setdefault(f, {})[gidx] = {
+                    r: [[kn[0], kn[1], c[0], c[1]] for kn, c in hist_fr[f][r].items()] for r in rates
+                }
 
-        del samples_if
+        if is_store is not None:
+            gaps_meta.append({"gap_index": gidx, "start": last_observed_index,
+                              "end": i, "length": current_gap_length})
+        del hist_fr
         gap_end_time = time.time()
         gap_times.append(gap_end_time - gap_start_time)
         sims_per_gap.append(gap_sims_total)
@@ -1311,6 +1344,43 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS(
     output["mis_score_transform"] = "jeffreys_point_n"  # (clip01*n+0.5)/(n+1), same n & range as baseline
     output["mis_log_floor"] = LOG_FLOOR
     output["mis_pooled_per_estimate"] = R * n_per_estimate
+
+    # ----- persist the (K,N) sufficient statistics to disk (opt-in via MG_IS_DATA_DIR) -----
+    # One gzipped JSON per instance. cells = [K, N, total_sims, hits] per (fault, gap, origin-rate);
+    # lets any future estimator (MC / origin-specific IS / balance-MIS) be recomputed WITHOUT re-running.
+    if is_store is not None:
+        import gzip as _gzip
+        import hashlib as _hashlib
+        _os.makedirs(_is_data_dir, exist_ok=True)
+        obs_sig = _hashlib.sha1(repr(observations).encode()).hexdigest()[:10]
+        fname = (f"is_seed{instance_seed}_obs{len(observations)}_"
+                 f"vis{num_of_observed_states}_B{B}_{obs_sig}.json.gz")
+        fpath = _os.path.join(_is_data_dir, fname)
+        payload = {
+            "schema": "is_sufficient_stats_v1",
+            "note": "data[fault][gap][origin_rate] = list of [K, N, total_sims, hits]; "
+                    "sufficient for MC / origin-specific IS / balance-heuristic MIS (no reruns needed).",
+            "instance_seed": instance_seed,
+            "budget_B": B,
+            "n_per_estimate": n_per_estimate,
+            "num_estimates": num_estimates,
+            "rates": rates,
+            "obs_len": len(observations),
+            "num_observed_states": num_of_observed_states,
+            "obs_sig": obs_sig,
+            "gaps": gaps_meta,
+            "faults": list(candidate_fault_modes.keys()),
+            "data": {
+                str(f): {str(g): {str(r): cells for r, cells in per_r.items()}
+                         for g, per_r in per_g.items()}
+                for f, per_g in is_store.items()
+            },
+        }
+        with _gzip.open(fpath, "wt", encoding="utf-8") as _fh:
+            _json.dump(payload, _fh)
+        output["is_data_file"] = fpath
+        output["is_data_cells"] = sum(len(cells) for per_g in is_store.values()
+                                      for per_r in per_g.values() for cells in per_r.values())
 
     return output
 
