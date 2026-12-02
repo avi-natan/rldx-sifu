@@ -31,7 +31,8 @@ from p_diagnosers import diagnosers, SIF, SN, W, SIFU, SIFU2, SIFU3, SIFU4, SIFU
     fault_identification_non_deterministic_PO_unknown_fault_rate_COCI_FR_B, \
     fault_identification_non_deterministic_PO_unknown_fault_rate_UGAPE_NO_INIT, \
     fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS, \
-    fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_SUB
+    fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_SUB, \
+    fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_ADAPTIVE_ESS
 from p_executor import execute
 
 
@@ -870,7 +871,8 @@ def run_NON_DETERMINSTIC_single_experiment_PO(domain_name,
                 "coci_fr_b": fault_identification_non_deterministic_PO_unknown_fault_rate_COCI_FR_B,
                 "ugape_no_init": fault_identification_non_deterministic_PO_unknown_fault_rate_UGAPE_NO_INIT,
                 "brute_even_mis": fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS,
-                "brute_even_mis_sub": fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_SUB}
+                "brute_even_mis_sub": fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_SUB,
+                "adaptive_ess": fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_ADAPTIVE_ESS}
     if unknown_fault_rate and use_racing:
         raw_output = fault_identification_non_deterministic_PO_unknown_fault_rate_RACING(
             debug_print=debug_print,

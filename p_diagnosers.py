@@ -1712,6 +1712,396 @@ def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_
     return output
 
 
+# =====================================================================================
+# brute_even_mis_adaptive_ess : same total budget B and per-(fault,gap) budget M = B/(F*G) as
+# brute_even / sub3, but the M rollouts are allocated across the 10 reference rates ADAPTIVELY by
+# Effective Sample Size (ESS). Each round we pick r_next = argmin_r ESS(r) -- the target rate the
+# current balance-heuristic MIS pool informs LEAST (is "thirstiest") -- and draw a batch there, then
+# recompute ESS. A small spanning init {0.1,0.5,0.9} (one batch each, the SAME anchors as sub3) makes
+# ESS well-defined over the whole grid; after that selection is PURE ESS (no likelihood / argmax /
+# UCB term). Final scoring is identical to sub3: balance-heuristic MIS p_hat at all 10 target rates,
+# matched Jeffreys (same per-estimate n = M/3 as sub3, so scores are on an identical scale),
+# max-over-rate. The ONLY intended difference from sub3 is how the per-(fault,gap) budget is split
+# across rates -- here data-adaptive instead of fixed-even on 3 rates. Budget knob: MG_BRUTE_B.
+#
+# Adaptive-MIS validity: the counts n_j are random (depend on earlier samples via ESS), so the
+# fixed-allocation balance heuristic is not automatically unbiased. We use the DETERMINISTIC-MIXTURE /
+# AMIS estimator: the denominator sum_j n_j c_{r_j}(K,N) uses the FINAL realized counts n_j, and every
+# pooled sample is weighted by that full realized mixture. This is the standard consistent AMIS form
+# (Cornuet et al. 2012, "Adaptive Multiple Importance Sampling"); finite-sample bias is second-order
+# and vanishes as M grows. Selection ESS depends only on (K,N) (coin-fire counts), NEVER on the hit
+# outcome H being estimated, so selection does not peek at the target quantity.
+#
+# Seeding: unit-stride, caller-managed per-rollout seeds (gap_base + rollout_index), one disjoint
+# block of size M per gap, reused across faults (CRN across faults). Unit stride (not the legacy
+# MAX_STATES stride) is required because the worst-case single-rate allocation can be ~B/F; each
+# rollout fully reseeds its RNG, so unit-stride integer seeds give independent replicates. Total
+# per-instance span = G*M ~ B/F << SEED_BLOCK.
+# =====================================================================================
+
+def _adaptive_ess_per_rate(hist, counts, rates):
+    """ESS(r) for every target rate r from the current pooled (K,N)->[tot,hits] histogram and the
+    realized per-rate counts. Balance-heuristic weights w_i(r) = c_r(x_i) / sum_j n_j c_{r_j}(x_i);
+    ESS(r) = (sum_i w_i)^2 / sum_i w_i^2. No supporting mass -> 0.0 (== maximally thirsty, gets picked).
+    Depends ONLY on (K,N), not on hits, so adaptive selection never conditions on the estimated H."""
+    active = [(rj, math.log(counts[rj])) for rj in rates if counts.get(rj, 0) > 0]
+    logden = {}
+    for kn in hist:
+        logden[kn] = _logsumexp([lc + _log_c_rate(rj, kn[0], kn[1]) for rj, lc in active])
+    ess = {}
+    for r in rates:
+        sw = 0.0
+        sw2 = 0.0
+        for kn, c in hist.items():
+            ld = logden[kn]
+            if ld == _NEG_INF:
+                continue
+            lcr = _log_c_rate(r, kn[0], kn[1])
+            if lcr == _NEG_INF:
+                continue
+            w = math.exp(lcr - ld)
+            sw += c[0] * w
+            sw2 += c[0] * w * w
+        ess[r] = (sw * sw) / sw2 if sw2 > 0.0 else 0.0
+    return ess
+
+
+def _one_rollout_kn_h(obs_start, obs_end, gap_len, fault_mode, rate, domain_name, seed,
+                      simulator, model, comparator, debug_print):
+    """A single (K, N, H) Monte-Carlo rollout at `rate`, seeded exactly by `seed` (caller manages the
+    unit stride). Wraps simulate_m_traces_mc_recorded with batch_size=1 so only this one seed is used
+    (the internal MAX_STATES stride is never consumed beyond the single rollout)."""
+    res = simulate_m_traces_mc_recorded(
+        obs_start, obs_end, gap_len, fault_mode, rate, domain_name, seed,
+        simulator, model, comparator, debug_print,
+        min_tries=1, max_tries=1, batch_size=1, epsilon=-1.0)
+    return res["samples"][0]
+
+
+def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_EVEN_MIS_ADAPTIVE_ESS(
+        debug_print,
+        render_mode,
+        instance_seed,
+        ml_model_name,
+        domain_name,
+        observations,
+        candidate_fault_modes,
+        fault_rate_candidates,
+        epsilon,
+        ):
+    """Adaptive-ESS MIS diagnoser. Per (fault,gap) budget M = B/(F*G) (same as sub3 / brute_even),
+    allocated across the 10 target rates by argmin-ESS selection (pure ESS, no likelihood/argmax/UCB).
+    Spanning init {0.1,0.5,0.9}. Final scoring = balance-heuristic MIS at all 10 rates, matched
+    Jeffreys, max-over-rate -- identical to sub3 except for the allocation. Budget knob: MG_BRUTE_B.
+    """
+    import os as _os
+    import json as _json
+    B = int(_os.environ["MG_BRUTE_B"])
+    _jeffreys = True
+    LOG_FLOOR = 1e-12
+    ROUNDS_TARGET = 300                 # ~#adaptive re-selection rounds; batch b = max(1, M//ROUNDS_TARGET)
+    ANCHORS_PREF = [0.1, 0.5, 0.9]      # spanning init -- the SAME 3 anchors sub3 samples
+
+    target_rates = list(fault_rate_candidates)
+    anchors = [a for a in ANCHORS_PREF if a in target_rates]
+    if not anchors:                                 # non-standard grid: fall back to min/median/max
+        anchors = [target_rates[0], target_rates[len(target_rates) // 2], target_rates[-1]]
+    A = len(anchors)
+
+    F = len(candidate_fault_modes)
+    G = sum(1 for _i in range(1, len(observations)) if observations[_i] is not None)
+    num_estimates = F * G                                   # per-(fault,gap) budget cells
+    M = max(1, round(B / num_estimates)) if num_estimates else 1     # rollouts per (fault,gap)
+    b = max(1, M // ROUNDS_TARGET)                          # adaptive batch size
+    # matched-Jeffreys n = sub3's per-estimate n (M/A) so the score scale is IDENTICAL to sub3;
+    # only the allocation differs. (A=3 -> n == B/(F*3*G) == sub3 n_per_estimate.)
+    n_jeffreys = max(1, round(B / (F * A * G))) if num_estimates else 1
+
+    diagnosis_seed = instance_seed + SIMULATION_OFFSET
+    policy = load_trained_model(domain_name, ml_model_name)
+    simulator = make_wrapped_env(domain_name, render_mode)
+    initial_obs, _ = simulator.reset(seed=instance_seed)
+    S_0 = initial_obs
+    assert comparators[domain_name](observations[0], S_0)
+    assert len(observations) <= MAX_STATES, (
+        f"trajectory length {len(observations)} exceeds MAX_STATES {MAX_STATES}; "
+        f"raise MAX_STATES in h_consts.")
+
+    diagnosis_time_sec_start = time.time()
+
+    mis_phat = {}
+    last_observed_index = 0
+    gap_times = []
+    num_gaps = 0
+    num_of_observed_states = 1
+    sims_per_gap = []
+    sims_per_pair = {}
+    ess_values = []
+    mis_raw_gt1 = 0
+    mis_raw_zero = 0
+    mis_estimate_count = 0
+    total_rollouts = 0
+    global_alloc = {r: 0 for r in target_rates}
+    distinct_counts = []                                    # #distinct rates sampled per (fault,gap)
+
+    _is_data_dir = _os.environ.get("MG_IS_DATA_DIR")
+    is_store = {} if _is_data_dir else None
+    gaps_meta = []
+
+    for i in range(1, len(observations)):
+        if observations[i] is None:
+            continue
+
+        mis_phat[i] = {r: {} for r in target_rates}
+        num_of_observed_states += 1
+        current_gap_length = i - last_observed_index
+
+        gidx = num_gaps
+        gap_base = diagnosis_seed + gidx * M               # disjoint seed block per gap (reused by faults)
+        assert gap_base + M < instance_seed + SEED_BLOCK, (
+            f"adaptive MC seeds overflow this instance's block (B={B}, M={M}, G={G}, gidx={gidx}); "
+            f"increase SEED_BLOCK.")
+
+        gap_start_time = time.time()
+        gap_sims_total = 0
+
+        for f in candidate_fault_modes:
+            fm = candidate_fault_modes[f]
+            counts = {r: 0 for r in target_rates}
+            hist = {}                                       # pooled (K,N)->[tot,hits] over all rates
+            per_rate_hist = {r: {} for r in target_rates}
+            gcnt = 0
+            remaining = M
+
+            def _accum(rate, nb):
+                nonlocal gcnt, remaining
+                for _ in range(nb):
+                    if remaining <= 0:
+                        return
+                    seed = gap_base + gcnt
+                    K, N, H = _one_rollout_kn_h(
+                        observations[last_observed_index], observations[i], current_gap_length,
+                        fm, rate, domain_name, seed, simulator, policy,
+                        comparators[domain_name], debug_print)
+                    cell = hist.get((K, N))
+                    if cell is None:
+                        cell = [0, 0]
+                        hist[(K, N)] = cell
+                    cell[0] += 1
+                    cell[1] += H
+                    pr = per_rate_hist[rate].get((K, N))
+                    if pr is None:
+                        pr = [0, 0]
+                        per_rate_hist[rate][(K, N)] = pr
+                    pr[0] += 1
+                    pr[1] += H
+                    counts[rate] += 1
+                    gcnt += 1
+                    remaining -= 1
+
+            # ----- spanning init: one batch at each anchor (ESS well-defined over the whole grid) -----
+            for a in anchors:
+                _accum(a, min(b, remaining))
+
+            # ----- pure-ESS adaptive allocation of the remaining budget -----
+            while remaining > 0:
+                ess = _adaptive_ess_per_rate(hist, counts, target_rates)
+                # argmin ESS; tie-break on fewest samples so equally-thirsty (incl. 0.0) rates spread
+                r_next = min(target_rates, key=lambda r: (ess[r], counts[r]))
+                _accum(r_next, min(b, remaining))
+
+            # ----- final balance-heuristic MIS estimate at ALL target rates (realized counts) -----
+            active = [(rj, math.log(counts[rj])) for rj in target_rates if counts[rj] > 0]
+            logden = {kn: _logsumexp([lc + _log_c_rate(rj, kn[0], kn[1]) for rj, lc in active])
+                      for kn in hist}
+            for r_t in target_rates:
+                num = 0.0
+                sw = 0.0
+                sw2 = 0.0
+                for kn, c in hist.items():
+                    ld = logden[kn]
+                    if ld == _NEG_INF:
+                        continue
+                    lcr = _log_c_rate(r_t, kn[0], kn[1])
+                    if lcr == _NEG_INF:
+                        continue
+                    w = math.exp(lcr - ld)
+                    sw += c[0] * w
+                    sw2 += c[0] * w * w
+                    num += c[1] * w
+                mis_phat[i][r_t][f] = num
+                mis_estimate_count += 1
+                if num > 1.0:
+                    mis_raw_gt1 += 1
+                if num == 0.0:
+                    mis_raw_zero += 1
+                if sw2 > 0.0:
+                    ess_values.append((sw * sw) / sw2)
+
+            nsamp = sum(counts.values())
+            total_rollouts += nsamp
+            gap_sims_total += nsamp
+            distinct_counts.append(sum(1 for r in target_rates if counts[r] > 0))
+            for r in target_rates:
+                if counts[r]:
+                    global_alloc[r] += counts[r]
+                    pk = f"{f}|{r}"
+                    sims_per_pair[pk] = sims_per_pair.get(pk, 0) + counts[r]
+
+            if is_store is not None:
+                is_store.setdefault(f, {})[gidx] = {
+                    r: [[kn[0], kn[1], c[0], c[1]] for kn, c in per_rate_hist[r].items()]
+                    for r in target_rates if counts[r] > 0
+                }
+
+        if is_store is not None:
+            gaps_meta.append({"gap_index": gidx, "start": last_observed_index,
+                              "end": i, "length": current_gap_length})
+        gap_end_time = time.time()
+        gap_times.append(gap_end_time - gap_start_time)
+        sims_per_gap.append(gap_sims_total)
+        num_gaps += 1
+        last_observed_index = i
+
+    def _score_and_rank(phat_table, rate_list, jeffreys_point):
+        logL = {}
+        for f in candidate_fault_modes:
+            logL[f] = {}
+            for r in rate_list:
+                s = 0.0
+                for i in range(1, len(observations)):
+                    if observations[i] is None:
+                        continue
+                    p = phat_table[i][r][f]
+                    if jeffreys_point:
+                        p_clip = min(max(p, 0.0), 1.0)
+                        p = (p_clip * n_jeffreys + 0.5) / (n_jeffreys + 1)
+                    p = min(max(p, LOG_FLOOR), 1.0)
+                    s += math.log(p)
+                logL[f][r] = s
+        best_rate = {}
+        best_logL = {}
+        for f in candidate_fault_modes:
+            br = max(rate_list, key=lambda r: logL[f][r])
+            best_rate[f] = br
+            best_logL[f] = logL[f][br]
+        ranked = sorted(best_logL.items(), key=lambda x: x[1], reverse=True)
+        return ranked, best_rate, best_logL, logL
+
+    mis_sorted, mis_best_rate, mis_best_logL, mis_logL = _score_and_rank(
+        mis_phat, target_rates, jeffreys_point=True)
+
+    sorted_faults = mis_sorted
+    best_rate_per_fault = mis_best_rate
+    T = num_of_observed_states - 1
+    sorted_faults_geo = ([(fault, math.exp(logL / T)) for fault, logL in sorted_faults]
+                         if T else [(fault, 0.0) for fault, _ in sorted_faults])
+
+    extra_output = ""
+    for fault, logL in sorted_faults:
+        rate = best_rate_per_fault[fault]
+        extra_output += (f"Fault: {fault}, logL: {logL:.6f}, Best Estimated Rate: {rate}\n")
+
+    diagnosis_time_sec = time.time() - diagnosis_time_sec_start
+    avg_gap_time = sum(gap_times) / len(gap_times) if gap_times else 0.0
+
+    output = {}
+    output["diagnosis_time_sec"] = diagnosis_time_sec
+    output["diagnosis_time_ms"] = diagnosis_time_sec * 1000
+    output["avg_gap_time"] = avg_gap_time
+    output["num_gaps"] = num_gaps
+    output["sorted_faults"] = sorted_faults
+    output["sorted_faults_with_exp_val"] = sorted_faults_geo
+    output["best_rate_per_fault"] = best_rate_per_fault
+    output["log_prob_total_per_fault_and_rate"] = mis_logL
+    output["fault_rate_candidates"] = fault_rate_candidates
+    output["observations"] = observations
+    output["observations_len"] = len(observations)
+    output["extra_output"] = extra_output
+
+    output["jeffreys_floor"] = _jeffreys
+    output["total_simulations"] = total_rollouts
+    output["sims_count"] = total_rollouts
+    output["sims_avg"] = (total_rollouts / (F * num_gaps)) if num_gaps else 0
+    output["sims_min"] = M
+    output["sims_max"] = M
+    output["sims_per_gap"] = _json.dumps(sims_per_gap)
+    output["sims_per_pair"] = _json.dumps(sims_per_pair)
+
+    output["budget_total_requested"] = B
+    output["budget_split"] = "adaptive_ess"
+    output["budget_per_estimate_n"] = n_jeffreys           # matched-Jeffreys n (== sub3 n_per_estimate)
+    output["budget_num_estimates"] = num_estimates
+    output["budget_M_per_fault_gap"] = M
+
+    output["mis_estimator"] = "balance_heuristic_adaptive_dm"   # deterministic-mixture / AMIS
+    output["mis_sample_rates"] = _json.dumps(target_rates)      # any target rate may be sampled
+    output["mis_target_rates"] = _json.dumps(target_rates)
+    output["mis_num_references"] = len(target_rates)
+    output["mis_num_targets"] = len(target_rates)
+    output["mis_mean_ess"] = (sum(ess_values) / len(ess_values)) if ess_values else 0.0
+    output["mis_min_ess"] = min(ess_values) if ess_values else 0.0
+    output["mis_estimate_count"] = mis_estimate_count
+    output["mis_raw_gt1_count"] = mis_raw_gt1
+    output["mis_raw_zero_count"] = mis_raw_zero
+    output["mis_score_transform"] = "jeffreys_point_n"
+    output["mis_log_floor"] = LOG_FLOOR
+    output["mis_pooled_per_estimate"] = M
+
+    # ----- adaptive-allocation diagnostics (answer "which rates does ESS pick?") -----
+    output["adaptive_rounds_target"] = ROUNDS_TARGET
+    output["adaptive_batch_b"] = b
+    output["adaptive_anchors"] = _json.dumps(anchors)
+    output["adaptive_alloc"] = _json.dumps(global_alloc)        # total rollouts per rate (this instance)
+    _alloc_tot = sum(global_alloc.values()) or 1
+    output["adaptive_alloc_frac"] = _json.dumps(
+        {str(r): round(global_alloc[r] / _alloc_tot, 5) for r in target_rates})
+    output["adaptive_distinct_rates_mean"] = (
+        sum(distinct_counts) / len(distinct_counts)) if distinct_counts else 0.0
+
+    if is_store is not None:
+        import gzip as _gzip
+        import hashlib as _hashlib
+        _os.makedirs(_is_data_dir, exist_ok=True)
+        obs_sig = _hashlib.sha1(repr(observations).encode()).hexdigest()[:10]
+        fname = (f"is_seed{instance_seed}_obs{len(observations)}_"
+                 f"vis{num_of_observed_states}_B{B}_{obs_sig}.json.gz")
+        fpath = _os.path.join(_is_data_dir, fname)
+        payload = {
+            "schema": "is_sufficient_stats_v1",
+            "note": "data[fault][gap][origin_rate] = list of [K, N, total_sims, hits]; origin rates "
+                    "are the ADAPTIVELY sampled rates (counts vary). budget_split=adaptive_ess.",
+            "instance_seed": instance_seed,
+            "budget_B": B,
+            "budget_split": "adaptive_ess",
+            "M_per_fault_gap": M,
+            "batch_b": b,
+            "anchors": anchors,
+            "n_per_estimate": n_jeffreys,
+            "num_estimates": num_estimates,
+            "rates": target_rates,
+            "target_rates": target_rates,
+            "alloc": global_alloc,
+            "obs_len": len(observations),
+            "num_observed_states": num_of_observed_states,
+            "obs_sig": obs_sig,
+            "gaps": gaps_meta,
+            "faults": list(candidate_fault_modes.keys()),
+            "data": {
+                str(f): {str(g): {str(r): cells for r, cells in per_r.items()}
+                         for g, per_r in per_g.items()}
+                for f, per_g in is_store.items()
+            },
+        }
+        with _gzip.open(fpath, "wt", encoding="utf-8") as _fh:
+            _json.dump(payload, _fh)
+        output["is_data_file"] = fpath
+        output["is_data_cells"] = sum(len(cells) for per_g in is_store.values()
+                                      for per_r in per_g.values() for cells in per_r.values())
+
+    return output
+
+
 def fault_identification_non_deterministic_PO_unknown_fault_rate_BRUTE_LENGTH(
         debug_print,
         render_mode,
